@@ -67,7 +67,7 @@ jobs:
           fetch-depth: 0 # the merge base, for the diff-aware scan
           persist-credentials: false
 
-      - name: Prepare (scan mode, rule packs, helper)
+      - name: Prepare (scan mode, helper, rules cache key)
         id: prepare
         env:
           EVENT: ${{ github.event_name }}
@@ -97,29 +97,62 @@ jobs:
           if [ "$mode" = diff ]; then
             baseline=$(git merge-base "origin/$BASE_REF" HEAD)
           fi
-          n=0
-          for p in "${packs[@]}"; do
-            n=$((n + 1))
-            # numbered, so the merge reads them in the caller's order
-            curl -fsSL --retry 3 -o "$d/packs/$(printf %02d "$n")-$p.yml" "https://semgrep.dev/c/p/$p"
-          done
-          # only its rule ids are used: each is dropped from the merged rules
-          curl -fsSL --retry 3 -o "$d/secrets.yml" https://semgrep.dev/c/p/secrets
+          # The merged rules are a weekly snapshot (ISO week, UTC): the scheduled scan on main merges
+          # them and saves them to the cache, and each PR that week restores them instead of
+          # spending most of its run parsing the packs. Any change to the image, the helper or the
+          # pack list starts a new entry.
+          helper=$(sha256sum "$d/semgrep_ci.py" | cut -c1-16)
+          image=${SEMGREP_IMAGE##*sha256:}
+          list=$(printf '%s ' "${packs[@]}" | sha256sum | cut -c1-16)
           {
             echo "SG_DIR=$d"
             echo "SG_HELPER=$d/semgrep_ci.py"
           } >> "$GITHUB_ENV"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
+          {
+            echo "mode=$mode"
+            echo "baseline=$baseline"
+            echo "packs=${packs[*]}"
+            echo "rules-key=semgrep-rules-$(date -u +%G-W%V)-${image:0:16}-$helper-$list"
+          } >> "$GITHUB_OUTPUT"
           echo "scan: $mode${baseline:+, baseline $baseline}; packs: ${packs[*]}"
 
+      # outside the checkout, so the scan's git tree stays clean; one job at a time uses a runner's
+      # _work directory, so no other job touches this file meanwhile
+      - name: Restore this week's merged rules
+        id: rules-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../.semgrep-rules/rules.json
+          key: ${{ steps.prepare.outputs.rules-key }}
+
       - name: Merge the rule packs
+        id: merge
+        env:
+          HIT: ${{ steps.rules-cache.outputs.cache-hit }}
+          PACK_NAMES: ${{ steps.prepare.outputs.packs }}
         run: |
-          cd "$SG_DIR/packs"
-          packs=(*.yml)
+          cached=../.semgrep-rules/rules.json
+          if [ "$HIT" = true ]; then
+            cp "$cached" "$SG_DIR/out/rules.json"
+            echo "rules: restored this week's merged rules from the cache"
+            exit 0
+          fi
+          read -ra packs <<< "$PACK_NAMES"
+          files=()
+          n=0
+          for p in "${packs[@]}"; do
+            n=$((n + 1))
+            # numbered, so the merge reads them in the caller's order
+            files+=("$(printf %02d "$n")-$p.yml")
+            curl -fsSL --retry 3 -o "$SG_DIR/packs/${files[-1]}" "https://semgrep.dev/c/p/$p"
+          done
+          # only its rule ids are used: each is dropped from the merged rules
+          curl -fsSL --retry 3 -o "$SG_DIR/secrets.yml" https://semgrep.dev/c/p/secrets
           docker run --rm --network none --label "$SG_LABEL-$RUNNER_NAME" --user "$(id -u):$(id -g)" \
             -v "$SG_DIR:/sg" -w /sg/packs --entrypoint python3 "$SEMGREP_IMAGE" \
-            /sg/semgrep_ci.py rules --secrets /sg/secrets.yml --out /sg/out/rules.json "${packs[@]}"
+            /sg/semgrep_ci.py rules --secrets /sg/secrets.yml --out /sg/out/rules.json "${files[@]}"
+          mkdir -p "$(dirname "$cached")"
+          cp "$SG_DIR/out/rules.json" "$cached"
 
       - name: Scan (${{ steps.prepare.outputs.mode }})
         id: scan
@@ -150,6 +183,13 @@ jobs:
             ${{ runner.temp }}/semgrep/out/semgrep.sarif
           retention-days: 30
           if-no-files-found: error
+
+      - name: Save this week's merged rules
+        if: ${{ !cancelled() && steps.rules-cache.outputs.cache-hit != 'true' && steps.merge.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../.semgrep-rules/rules.json
+          key: ${{ steps.prepare.outputs.rules-key }}
 
       - name: Remove containers left by a cancelled or timed-out step
         # --rm only fires when the process exits; a killed docker client leaves the container running
