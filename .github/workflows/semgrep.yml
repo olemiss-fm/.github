@@ -81,13 +81,6 @@ jobs:
           d="$RUNNER_TEMP/semgrep"
           rm -rf "$d"
           mkdir -p "$d/packs" "$d/out"
-          if [ "$EVENT" = pull_request ] && [ "$FULL_SCAN" != true ]; then
-            mode='diff'
-            baseline=$(git merge-base "origin/$BASE_REF" HEAD)
-          else
-            mode='full'
-            baseline=
-          fi
           if [ "$TOOLS_REPO" = "$GITHUB_REPOSITORY" ]; then
             # this repo calling itself: test the helper the PR carries
             cp scripts/semgrep/semgrep_ci.py "$d/semgrep_ci.py"
@@ -96,14 +89,19 @@ jobs:
             curl -fsSL --retry 3 -o "$d/semgrep_ci.py" \
               "https://raw.githubusercontent.com/$TOOLS_REPO/$TOOLS_SHA/scripts/semgrep/semgrep_ci.py"
           fi
-          read -ra packs -d '' <<< "$CONFIGS" || true
-          [ "${#packs[@]}" -gt 0 ] || { echo "configs is empty: name at least one registry pack"; exit 2; }
+          # the helper refuses an event, full-scan or configs value it has no rule for
+          plan=$(python3 "$d/semgrep_ci.py" plan --event "$EVENT" --full-scan "$FULL_SCAN" --configs "$CONFIGS")
+          mode=$(sed -n 's/^mode=//p' <<< "$plan")
+          read -ra packs <<< "$(sed -n 's/^packs=//p' <<< "$plan")"
+          baseline=
+          if [ "$mode" = diff ]; then
+            baseline=$(git merge-base "origin/$BASE_REF" HEAD)
+          fi
           n=0
           for p in "${packs[@]}"; do
-            [[ "$p" =~ ^p/[a-z0-9][a-z0-9-]*$ ]] || { echo "config '$p' is not a registry pack (p/<name>)"; exit 2; }
             n=$((n + 1))
             # numbered, so the merge reads them in the caller's order
-            curl -fsSL --retry 3 -o "$d/packs/$(printf %02d "$n")-${p#p/}.yml" "https://semgrep.dev/c/$p"
+            curl -fsSL --retry 3 -o "$d/packs/$(printf %02d "$n")-$p.yml" "https://semgrep.dev/c/p/$p"
           done
           # only its rule ids are used: each is dropped from the merged rules
           curl -fsSL --retry 3 -o "$d/secrets.yml" https://semgrep.dev/c/p/secrets
@@ -113,7 +111,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
-          echo "scan: $mode${baseline:+, baseline $baseline}; packs: ${packs[*]} (secrets rules dropped)"
+          echo "scan: $mode${baseline:+, baseline $baseline}; packs: ${packs[*]}"
 
       - name: Merge the rule packs
         run: |

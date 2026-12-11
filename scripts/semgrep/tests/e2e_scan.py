@@ -86,27 +86,9 @@ def fixture(root: Path, name: str, head_files: dict[str, str]) -> tuple[Path, st
 def run(repo: Path, out: Path, image: str, rules: Path, mode: str, base: str) -> tuple[int, int, dict]:
     """(scan exit, report exit, semgrep JSON)."""
     out.mkdir()
-    scan = subprocess.run(  # noqa: S603 - our own helper, fixed arguments
-        [
-            sys.executable,
-            str(HELPER),
-            "scan",
-            "--image",
-            image,
-            "--rules",
-            str(rules),
-            "--out",
-            str(out),
-            "--mode",
-            mode,
-            "--baseline",
-            base,
-            "--label",
-            "fm.semgrep-e2e",
-        ],
-        cwd=repo,
-        check=False,
-    )
+    argv = [sys.executable, str(HELPER), "scan", "--image", image, "--rules", str(rules), "--out", str(out)]
+    argv += ["--mode", mode, "--baseline", base, "--label", "fm.semgrep-e2e"]
+    scan = subprocess.run(argv, cwd=repo, check=False)  # noqa: S603 - our own helper, fixed arguments
     report = subprocess.run(  # noqa: S603 - our own helper, fixed arguments
         [sys.executable, str(HELPER), "report", "--mode", mode, "--input", str(out / "semgrep.json")],
         check=False,

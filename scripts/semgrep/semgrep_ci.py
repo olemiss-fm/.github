@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Helpers for the shared Semgrep workflow (.github/workflows/semgrep.yml, olemiss-fm/ops#2041).
 
+  plan    validate the caller's event, full-scan and configs inputs and print the scan mode and
+          the registry pack names; anything it has no rule for is refused.
   rules   merge the registry packs the caller named into one rule file, minus every secrets rule
-          (gitleaks and TruffleHog own secrets). Runs in the Semgrep container: it needs
-          ruamel.yaml, which that image carries.
+          (gitleaks and TruffleHog own secrets) and minus every rule the pinned Semgrep cannot
+          run (min-version, max-version). Runs in the Semgrep container: it needs ruamel.yaml,
+          which that image carries, and reads the Semgrep version installed there.
   scan    run the pinned Semgrep image on the checkout in the current directory, in a container
           with no network: diff-aware against a baseline commit, or the whole repository.
   report  read Semgrep's JSON output, write the job summary and the PR annotations, and give the
@@ -21,6 +24,7 @@ import argparse
 import collections
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -81,15 +85,75 @@ def merge_packs(packs: list[list[dict]], secrets_ids: frozenset[str]) -> tuple[l
     return kept, len(dropped)
 
 
+def parse_version(text: object, what: str) -> tuple[int, ...]:
+    if not isinstance(text, str) or not re.fullmatch(r"\d+(\.\d+)*", text.strip()):
+        raise SystemExit(f"semgrep_ci rules: {what} {text!r} is not a version like 1.188.0")
+    return tuple(int(part) for part in text.strip().split("."))
+
+
+def runnable(rules: list[dict], semgrep: tuple[int, ...]) -> tuple[list[dict], int]:
+    """The rules this Semgrep version can run, and how many it cannot. Semgrep reports a rule outside
+    its min-version/max-version as an error, which would fail every diff scan, so such a rule is
+    dropped here and counted instead (registry packs are not pinned; the image is)."""
+    kept = []
+    for rule in rules:
+        low, high = rule.get("min-version"), rule.get("max-version")
+        if low is not None and parse_version(low, f"min-version of {rule['id']}") > semgrep:
+            continue
+        if high is not None and parse_version(high, f"max-version of {rule['id']}") < semgrep:
+            continue
+        kept.append(rule)
+    return kept, len(rules) - len(kept)
+
+
+def installed_semgrep() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("semgrep")
+    except PackageNotFoundError as exc:
+        raise SystemExit("semgrep_ci rules: Semgrep is not installed here; pass --semgrep-version") from exc
+
+
 def cmd_rules(args: argparse.Namespace) -> int:
+    given = args.semgrep_version
+    # an empty --semgrep-version is refused by parse_version, never read as "use the installed one"
+    semgrep = parse_version(installed_semgrep() if given is None else given, "Semgrep version")
     secrets_ids = frozenset(r["id"] for r in load_pack(args.secrets))
     packs = [load_pack(p) for p in args.packs]
-    kept, dropped = merge_packs(packs, secrets_ids)
+    merged, dropped = merge_packs(packs, secrets_ids)
+    kept, too_new = runnable(merged, semgrep)
     if not kept:
-        raise SystemExit("semgrep_ci rules: no rules left after dropping the secrets rules")
+        raise SystemExit("semgrep_ci rules: no rules left to run after the drops")
     # JSON is YAML, so Semgrep reads it as a config file; json.dumps keeps every regex exact.
     args.out.write_text(json.dumps({"rules": kept}), encoding="utf-8")
-    print(f"rules: {len(kept)} kept from {len(packs)} pack(s), {dropped} secrets rule(s) dropped")
+    print(
+        f"rules: {len(kept)} kept from {len(packs)} pack(s), {dropped} secrets rule(s) dropped, "
+        f"{too_new} rule(s) dropped that Semgrep {'.'.join(map(str, semgrep))} cannot run"
+    )
+    return 0
+
+
+EVENT_MODES = {"pull_request": "diff", "schedule": "full", "workflow_dispatch": "full"}
+PACK_NAME = re.compile(r"p/[a-z0-9][a-z0-9-]*")
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    """mode=<diff|full> and packs=<names> lines for $GITHUB_OUTPUT, or a refusal."""
+    if args.event not in EVENT_MODES:
+        # a report-only full scan always passes, so an event this has no rule for must not get one
+        raise SystemExit(f"semgrep_ci plan: event {args.event!r} is not one of {', '.join(EVENT_MODES)}")
+    if args.full_scan not in ("true", "false"):
+        raise SystemExit(f"semgrep_ci plan: full-scan {args.full_scan!r} is not true or false")
+    packs = args.configs.split()
+    if not packs:
+        raise SystemExit("semgrep_ci plan: configs is empty: name at least one registry pack")
+    for pack in packs:
+        if not PACK_NAME.fullmatch(pack):
+            raise SystemExit(f"semgrep_ci plan: config {pack!r} is not a registry pack (p/<name>)")
+    mode = "full" if args.full_scan == "true" else EVENT_MODES[args.event]
+    print(f"mode={mode}")
+    print("packs=" + " ".join(p.removeprefix("p/") for p in packs))
     return 0
 
 
@@ -279,7 +343,12 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("rules", help="merge registry packs into one rule file, secrets rules dropped")
     r.add_argument("--secrets", type=Path, required=True, help="the p/secrets pack, whose rule ids are dropped")
     r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--semgrep-version", help="default: the Semgrep installed where this runs")
     r.add_argument("packs", type=Path, nargs="+")
+    pl = sub.add_parser("plan", help="validate the caller's inputs; print the scan mode and the pack names")
+    pl.add_argument("--event", required=True, help="github.event_name")
+    pl.add_argument("--full-scan", required=True, help="the full-scan input: true or false")
+    pl.add_argument("--configs", required=True, help="the configs input: space-separated p/<name>")
     s = sub.add_parser("scan", help="run the pinned Semgrep image on the checkout in the current directory")
     s.add_argument("--image", required=True, help="the Semgrep image, by digest")
     s.add_argument("--rules", type=Path, required=True, help="the merged rule file (from rules)")
@@ -294,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--summary", type=Path, help="append the markdown here ($GITHUB_STEP_SUMMARY)")
     args = ap.parse_args(argv)
     try:
-        commands = {"rules": cmd_rules, "scan": cmd_scan, "report": cmd_report}
+        commands = {"plan": cmd_plan, "rules": cmd_rules, "scan": cmd_scan, "report": cmd_report}
         return commands[args.cmd](args)
     except SystemExit as exc:
         if isinstance(exc.code, str):

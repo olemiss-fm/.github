@@ -78,7 +78,7 @@ def run_rules(tmp_path, *packs, secrets=SECRETS_PACK):
     sec = write(tmp_path, "secrets.yml", secrets)
     files = [str(write(tmp_path, f"{i:02d}.yml", text)) for i, text in enumerate(packs, 1)]
     out = tmp_path / "rules.json"
-    rc = semgrep_ci.main(["rules", "--secrets", str(sec), "--out", str(out), *files])
+    rc = semgrep_ci.main(["rules", "--secrets", str(sec), "--out", str(out), "--semgrep-version", "1.188.0", *files])
     return rc, (json.loads(out.read_text()) if out.exists() else None)
 
 
@@ -305,3 +305,124 @@ def test_scan_builds_the_container_command(tmp_path, monkeypatch):
         assert tail[i : i + 2] == flag
     assert "--exclude=archive" in tail and "--exclude=-odd" in tail
     assert "--sarif-output" not in tail
+
+
+# ---- plan ----------------------------------------------------------------------
+def plan(capsys, event="pull_request", full_scan="false", configs="p/default p/python"):
+    rc = semgrep_ci.main(["plan", "--event", event, "--full-scan", full_scan, "--configs", configs])
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+@pytest.mark.parametrize(
+    ("event", "full_scan", "mode"),
+    [
+        ("pull_request", "false", "diff"),
+        ("pull_request", "true", "full"),
+        ("schedule", "false", "full"),
+        ("workflow_dispatch", "false", "full"),
+        ("workflow_dispatch", "true", "full"),
+    ],
+)
+def test_plan_mode_by_event(capsys, event, full_scan, mode):
+    rc, out, _ = plan(capsys, event, full_scan)
+    assert rc == 0
+    assert out.splitlines() == [f"mode={mode}", "packs=default python"]
+
+
+@pytest.mark.parametrize("event", ["push", "merge_group", "pull_request_target", "", "PULL_REQUEST"])
+def test_plan_refuses_an_event_it_has_no_rule_for(capsys, event):
+    rc, out, err = plan(capsys, event=event)
+    assert rc == 2 and out == ""
+    assert "is not one of" in err
+
+
+@pytest.mark.parametrize("full_scan", ["", "yes", "True", "1"])
+def test_plan_refuses_a_full_scan_value_that_is_not_true_or_false(capsys, full_scan):
+    rc, out, _ = plan(capsys, full_scan=full_scan)
+    assert rc == 2 and out == ""
+
+
+@pytest.mark.parametrize("configs", ["", "   ", "\n\t"])
+def test_plan_refuses_empty_configs(capsys, configs):
+    rc, out, err = plan(capsys, configs=configs)
+    assert rc == 2 and out == ""
+    assert "configs is empty" in err
+
+
+@pytest.mark.parametrize(
+    "configs", ["default", "p/", "p/Python", "p/../x", "p/default ./rules.yml", "https://semgrep.dev/c/p/x", "r/x"]
+)
+def test_plan_refuses_a_config_that_is_not_a_registry_pack(capsys, configs):
+    rc, out, err = plan(capsys, configs=configs)
+    assert rc == 2 and out == ""
+    assert "is not a registry pack" in err
+
+
+# ---- rules the pinned Semgrep cannot run ---------------------------------------
+VERSIONED_PACK = """\
+rules:
+- id: a.old-enough
+  min-version: 1.100.0
+  pattern: eval(...)
+  languages: [python]
+  message: m
+  severity: ERROR
+- id: a.too-new
+  min-version: 1.189.0
+  pattern: eval(...)
+  languages: [python]
+  message: m
+  severity: ERROR
+- id: a.retired
+  max-version: 1.187.9
+  pattern: eval(...)
+  languages: [python]
+  message: m
+  severity: ERROR
+- id: a.exact
+  min-version: 1.188.0
+  max-version: 1.188.0
+  pattern: eval(...)
+  languages: [python]
+  message: m
+  severity: ERROR
+"""
+
+
+def run_versioned(tmp_path, pack, version="1.188.0"):
+    sec = write(tmp_path, "secrets.yml", SECRETS_PACK)
+    src = write(tmp_path, "01.yml", pack)
+    out = tmp_path / "rules.json"
+    rc = semgrep_ci.main(["rules", "--secrets", str(sec), "--out", str(out), "--semgrep-version", version, str(src)])
+    return rc, (json.loads(out.read_text()) if out.exists() else None)
+
+
+def test_rules_drop_what_the_pinned_semgrep_cannot_run(tmp_path, capsys):
+    rc, doc = run_versioned(tmp_path, VERSIONED_PACK)
+    assert rc == 0
+    assert [r["id"] for r in doc["rules"]] == ["a.old-enough", "a.exact"]
+    assert "2 rule(s) dropped that Semgrep 1.188.0 cannot run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["1.x", "", "latest", "v1.2"])
+def test_rules_refuse_a_version_they_cannot_read(tmp_path, bad):
+    if bad:  # an empty min-version is YAML null: no constraint, so only the version argument is tried
+        rc, doc = run_versioned(tmp_path, VERSIONED_PACK.replace("1.189.0", f"'{bad}'", 1))
+        assert rc == 2 and doc is None
+    rc, doc = run_versioned(tmp_path, DEFAULT_PACK, version=bad)
+    assert rc == 2 and doc is None
+
+
+def test_rules_refuse_without_a_semgrep_version(tmp_path, monkeypatch, capsys):
+    from importlib import metadata
+
+    def missing(_):
+        raise metadata.PackageNotFoundError("semgrep")
+
+    monkeypatch.setattr(metadata, "version", missing)
+    sec = write(tmp_path, "secrets.yml", SECRETS_PACK)
+    src = write(tmp_path, "01.yml", DEFAULT_PACK)
+    rc = semgrep_ci.main(["rules", "--secrets", str(sec), "--out", str(tmp_path / "r.json"), str(src)])
+    assert rc == 2
+    assert "pass --semgrep-version" in capsys.readouterr().err

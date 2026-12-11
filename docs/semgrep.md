@@ -13,7 +13,9 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
    p/typescript p/java p/dockerfile`) are fetched from semgrep.dev at run time. That fetch is the
    only network use. `scripts/semgrep/semgrep_ci.py rules` (from this repo, at the same SHA as the
    workflow) merges them into one rule file and drops every secrets rule: each rule id in `p/secrets`
-   and every id under `generic.secrets.`. gitleaks and TruffleHog own secrets. Code-pattern rules
+   and every id under `generic.secrets.`. It also drops each rule the pinned Semgrep cannot run
+   (its `min-version` is newer, or its `max-version` older), since Semgrep reports such a rule as
+   an error, and the log line counts both drops. gitleaks and TruffleHog own secrets. Code-pattern rules
    such as a hardcoded JWT key stay: they are SAST rules, not the secrets ruleset.
 2. **Scan.** A digest-pinned Semgrep image runs in a container with no network (`--network none`):
    no login, no token, no metrics, no version check.
@@ -22,8 +24,9 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
      findings the baseline does not already have. A changed file of any size is scanned
      (`--max-target-bytes 0`; Semgrep's default skips files over 1 MB unseen), and each rule gets
      30 s per file instead of 5.
-   - **Any other event** (the weekly schedule, workflow_dispatch), or `full-scan: true`: the whole
-     repository.
+   - **schedule or workflow_dispatch**, or `full-scan: true`: the whole repository.
+   - **Any other event** (push, merge_group, pull_request_target) is refused: the job fails
+     rather than run a report-only scan that would always pass.
 3. **Verdict.** `semgrep_ci.py report` writes the job summary.
    - On a PR, a new **ERROR** finding (Semgrep's newer names HIGH and CRITICAL too) fails the check.
      WARNING, INFO, MEDIUM and LOW only report. A severity the helper has no rule for counts as
