@@ -6,9 +6,9 @@ name: Semgrep
 # pull_request: a diff-aware scan. Semgrep scans only the files the PR changes and reports only the
 # findings the merge base does not already have. A new ERROR (HIGH, CRITICAL) finding fails the
 # check; WARNING and INFO are reported in the job summary and as annotations.
-# Any other event (schedule, workflow_dispatch), or full-scan: true: the whole repository, report
-# only, with the JSON and SARIF uploaded as a 30-day artifact. GitHub code scanning is not used:
-# it needs Advanced Security, which the org's Free plan does not have.
+# schedule or workflow_dispatch, or full-scan: true: the whole repository, report only, with the
+# JSON and SARIF uploaded as a 30-day artifact. Any other event is refused. GitHub code scanning is
+# not used: it needs Advanced Security, which the org's Free plan does not have.
 #
 # Rules are the registry packs in `configs`, fetched from semgrep.dev at run time (the only network
 # use), merged into one file with every secrets rule dropped (gitleaks and TruffleHog own secrets),
