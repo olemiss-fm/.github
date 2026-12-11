@@ -10,8 +10,8 @@ from a thin caller pinned to a commit SHA of this repo. The job runs in the call
 repo's runners (`fm-ci` by default, so 0 GitHub minutes).
 
 1. **Rules.** The registry packs in `configs` (default `p/default p/python p/javascript
-   p/typescript p/java p/dockerfile`) are fetched from semgrep.dev at run time. That fetch is the
-   only network use. `scripts/semgrep/semgrep_ci.py rules` (from this repo, at the same SHA as the
+   p/typescript p/java p/dockerfile`) are fetched from semgrep.dev. That fetch is the only network
+   use. `scripts/semgrep/semgrep_ci.py rules` (from this repo, at the same SHA as the
    workflow) merges them into one rule file and drops every secrets rule: each rule id in `p/secrets`
    and every id under `generic.secrets.`. It also drops each rule the pinned Semgrep cannot run
    (its `min-version` is newer, or its `max-version` older), since Semgrep reports such a rule as
@@ -22,7 +22,16 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
    of parsing the packs again (about 30 to 50 s on the fm-ci hosts). A run that finds no entry (no
    scheduled run yet this week, or a changed pack list) fetches and merges the packs itself and
    saves the result for its own later runs. A PR's cache entries are visible only to that PR, so
-   no PR can change the rules another PR or main uses. gitleaks and TruffleHog own secrets. Code-pattern rules
+   no PR can change the rules another PR or main uses.
+
+   Only rules Semgrep ran without crashing are saved. If a saved snapshot is bad anyway (every
+   PR that week fails on the same rule error), delete it and re-run; the next run merges fresh
+   rules:
+
+   ```bash
+   gh cache list --repo olemiss-fm/<repo> --key semgrep-rules-
+   gh cache delete --repo olemiss-fm/<repo> <key>
+   ``` gitleaks and TruffleHog own secrets. Code-pattern rules
    such as a hardcoded JWT key stay: they are SAST rules, not the secrets ruleset.
 2. **Scan.** A digest-pinned Semgrep image runs in a container with no network (`--network none`):
    no login, no token, no metrics, no version check.

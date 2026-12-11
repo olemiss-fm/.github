@@ -10,9 +10,10 @@ name: Semgrep
 # JSON and SARIF uploaded as a 30-day artifact. Any other event is refused. GitHub code scanning is
 # not used: it needs Advanced Security, which the org's Free plan does not have.
 #
-# Rules are the registry packs in `configs`, fetched from semgrep.dev at run time (the only network
-# use), merged into one file with every secrets rule dropped (gitleaks and TruffleHog own secrets),
-# and run by a digest-pinned Semgrep in a container with no network: no login, no token, no metrics.
+# Rules are the registry packs in `configs`, fetched from semgrep.dev (the only network use) and
+# merged into one file with every secrets rule dropped (gitleaks and TruffleHog own secrets), cached
+# as a weekly snapshot, and run by a digest-pinned Semgrep in a container with no network: no login,
+# no token, no metrics.
 
 on:
   workflow_call:
@@ -185,7 +186,8 @@ jobs:
       # after the scan, so the file in the checkout never reaches Semgrep
       - name: Stage the merged rules for the cache
         id: stage
-        if: ${{ !cancelled() && steps.rules-cache.outputs.cache-hit != 'true' && steps.merge.outcome == 'success' }}
+        # only rules Semgrep ran without crashing are kept for the week
+        if: ${{ !cancelled() && steps.rules-cache.outputs.cache-hit != 'true' && steps.scan.outcome == 'success' }}
         run: mkdir -p .fm-semgrep-rules-cache && cp "$SG_DIR/out/rules.json" .fm-semgrep-rules-cache/rules.json
 
       - name: Save this week's merged rules
