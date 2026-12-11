@@ -22,6 +22,9 @@ how to report a security issue.
 - **Security policy.** `SECURITY.md` says how to report a vulnerability in any org repo.
 - **Shared labels.** `labels.yml` is the label set, authored org-wide and so far applied to
   fm-comp-time only.
+- **Shared CI workflows.** `.github/workflows/quality-gates.yml` (the changed-lines quality
+  ratchet) and `.github/workflows/semgrep.yml` (Semgrep SAST), each called by a thin workflow in
+  every app repo that pins it to a commit SHA.
 
 ## Repository layout
 
@@ -53,7 +56,8 @@ gh repo list olemiss-fm --no-archived --json name,description
 ## Deploy
 
 Merging to `main` publishes the change: GitHub renders `profile/README.md` on the org page
-immediately. There are no workflows and no releases.
+immediately. There are no releases: a shared workflow change reaches a repo when its caller's pin
+moves to the new SHA.
 
 ## Documentation
 
@@ -63,6 +67,8 @@ immediately. There are no workflows and no releases.
 | [`WAYS-OF-WORKING.md`](WAYS-OF-WORKING.md) | How work moves from request to done |
 | [`project-management/README.md`](project-management/README.md) | Running the board |
 | [`SECURITY.md`](SECURITY.md) | Reporting a vulnerability |
+| [`docs/quality-gates.md`](docs/quality-gates.md) | The shared quality-gates workflow and its caller |
+| [`docs/semgrep.md`](docs/semgrep.md) | The shared Semgrep workflow, its caller, and handling a finding |
 
 ---
 

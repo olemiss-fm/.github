@@ -1,0 +1,168 @@
+name: Semgrep
+
+# The shared Semgrep SAST workflow for every olemiss-fm repo (olemiss-fm/ops#2041). Each repo keeps
+# a thin caller pinned to a commit SHA of this file (the caller and every input: docs/semgrep.md).
+#
+# pull_request: a diff-aware scan. Semgrep scans only the files the PR changes and reports only the
+# findings the merge base does not already have. A new ERROR (HIGH, CRITICAL) finding fails the
+# check; WARNING and INFO are reported in the job summary and as annotations.
+# Any other event (schedule, workflow_dispatch), or full-scan: true: the whole repository, report
+# only, with the JSON and SARIF uploaded as a 30-day artifact. GitHub code scanning is not used:
+# it needs Advanced Security, which the org's Free plan does not have.
+#
+# Rules are the registry packs in `configs`, fetched from semgrep.dev at run time (the only network
+# use), merged into one file with every secrets rule dropped (gitleaks and TruffleHog own secrets),
+# and run by a digest-pinned Semgrep in a container with no network: no login, no token, no metrics.
+
+on:
+  workflow_call:
+    inputs:
+      configs:
+        description: Space-separated Semgrep registry packs (p/<name>). Secrets rules are always dropped.
+        type: string
+        default: p/default p/python p/javascript p/typescript p/java p/dockerfile
+      exclude:
+        description: Space-separated paths or globs Semgrep skips (--exclude), on top of the repo's .semgrepignore.
+        type: string
+        default: ''
+      full-scan:
+        description: Scan the whole repository even on a pull_request (report only).
+        type: boolean
+        default: false
+      runs-on:
+        description: Runner labels as JSON. The fm-ci group serves private repos only.
+        type: string
+        default: '["self-hosted", "fm-ci"]'
+      timeout-minutes:
+        description: Job timeout.
+        type: number
+        default: 20
+
+env:
+  SEMGREP_IMAGE: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 # 1.188.0
+
+jobs:
+  semgrep:
+    name: semgrep
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    # the caller grants this and sets no concurrency group of its own with the same name
+    permissions:
+      contents: read
+    concurrency:
+      group: semgrep-${{ github.workflow }}-${{ inputs.full-scan }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    env:
+      # every container carries it, so the last step can remove what a cancel left (ops#815)
+      SG_LABEL: fm.semgrep=${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the merge base, for the diff-aware scan
+          persist-credentials: false
+
+      - name: Prepare (scan mode, rule packs, helper)
+        id: prepare
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL_SCAN: ${{ inputs.full-scan }}
+          BASE_REF: ${{ github.base_ref }}
+          CONFIGS: ${{ inputs.configs }}
+          # this workflow's own repo and commit, so the helper is the one this file was pinned with
+          TOOLS_REPO: ${{ job.workflow_repository }}
+          TOOLS_SHA: ${{ job.workflow_sha }}
+        run: |
+          d="$RUNNER_TEMP/semgrep"
+          rm -rf "$d"
+          mkdir -p "$d/packs" "$d/out"
+          if [ "$EVENT" = pull_request ] && [ "$FULL_SCAN" != true ]; then
+            mode='diff'
+            baseline=$(git merge-base "origin/$BASE_REF" HEAD)
+          else
+            mode='full'
+            baseline=
+          fi
+          if [ "$TOOLS_REPO" = "$GITHUB_REPOSITORY" ]; then
+            # this repo calling itself: test the helper the PR carries
+            cp scripts/semgrep/semgrep_ci.py "$d/semgrep_ci.py"
+          else
+            [ -n "$TOOLS_SHA" ] || { echo "no workflow SHA in the job context"; exit 2; }
+            curl -fsSL --retry 3 -o "$d/semgrep_ci.py" \
+              "https://raw.githubusercontent.com/$TOOLS_REPO/$TOOLS_SHA/scripts/semgrep/semgrep_ci.py"
+          fi
+          read -ra packs -d '' <<< "$CONFIGS" || true
+          [ "${#packs[@]}" -gt 0 ] || { echo "configs is empty: name at least one registry pack"; exit 2; }
+          n=0
+          for p in "${packs[@]}"; do
+            [[ "$p" =~ ^p/[a-z0-9][a-z0-9-]*$ ]] || { echo "config '$p' is not a registry pack (p/<name>)"; exit 2; }
+            n=$((n + 1))
+            # numbered, so the merge reads them in the caller's order
+            curl -fsSL --retry 3 -o "$d/packs/$(printf %02d "$n")-${p#p/}.yml" "https://semgrep.dev/c/$p"
+          done
+          # only its rule ids are used: each is dropped from the merged rules
+          curl -fsSL --retry 3 -o "$d/secrets.yml" https://semgrep.dev/c/p/secrets
+          {
+            echo "SG_DIR=$d"
+            echo "SG_HELPER=$d/semgrep_ci.py"
+            # flags every container shares: no network, run as the runner user, writable /tmp
+            echo "SG_DOCKER=--rm --network none --label $SG_LABEL --user $(id -u):$(id -g) --tmpfs /tmp:exec,mode=1777 -e HOME=/tmp"
+          } >> "$GITHUB_ENV"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
+          echo "scan: $mode${baseline:+, baseline $baseline}; packs: ${packs[*]} (secrets rules dropped)"
+
+      - name: Merge the rule packs
+        run: |
+          cd "$SG_DIR/packs"
+          packs=(*.yml)
+          # shellcheck disable=SC2086
+          docker run $SG_DOCKER -v "$SG_DIR:/sg" -w /sg/packs --entrypoint python3 "$SEMGREP_IMAGE" \
+            /sg/semgrep_ci.py rules --secrets /sg/secrets.yml --out /sg/out/rules.json "${packs[@]}"
+
+      - name: Scan (${{ steps.prepare.outputs.mode }})
+        id: scan
+        env:
+          MODE: ${{ steps.prepare.outputs.mode }}
+          BASELINE: ${{ steps.prepare.outputs.baseline }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          args=(--config /semgrep-rules.json --metrics off --disable-version-check --json --output /out/semgrep.json)
+          read -ra globs -d '' <<< "$EXCLUDE" || true
+          for g in "${globs[@]}"; do args+=(--exclude "$g"); done
+          if [ "$MODE" = diff ]; then
+            args+=(--baseline-commit "$BASELINE")
+          else
+            args+=(--sarif-output /out/semgrep.sarif)
+          fi
+          # the rules sit at / so Semgrep does not prefix each rule id with their directory
+          # shellcheck disable=SC2086
+          docker run $SG_DOCKER -e SEMGREP_SEND_METRICS=off -v "$PWD:/src" -w /src \
+            -v "$SG_DIR/out/rules.json:/semgrep-rules.json:ro" -v "$SG_DIR/out:/out" \
+            "$SEMGREP_IMAGE" semgrep scan "${args[@]}"
+
+      - name: Report
+        env:
+          MODE: ${{ steps.prepare.outputs.mode }}
+        run: python3 "$SG_HELPER" report --mode "$MODE" --input "$SG_DIR/out/semgrep.json" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the full-scan results
+        if: ${{ !cancelled() && steps.prepare.outputs.mode == 'full' && steps.scan.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-full-scan
+          path: |
+            ${{ runner.temp }}/semgrep/out/semgrep.json
+            ${{ runner.temp }}/semgrep/out/semgrep.sarif
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Remove containers left by a cancelled or timed-out step
+        # --rm only fires when the process exits; a killed docker client leaves the container running
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        run: docker ps -aq --filter "label=$SG_LABEL" | xargs -r docker rm -f

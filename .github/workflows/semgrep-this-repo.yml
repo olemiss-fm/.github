@@ -1,0 +1,23 @@
+name: Semgrep (this repo)
+
+# This repo's own caller of the shared semgrep.yml. A PR here runs the workflow and helper it
+# carries, both scan modes, so a change is tested before any repo pins it. GitHub-hosted: this repo
+# is public (free minutes) and the fm-ci runner group serves private repos only.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    uses: ./.github/workflows/semgrep.yml
+    with:
+      runs-on: '["ubuntu-latest"]'
+
+  full:
+    uses: ./.github/workflows/semgrep.yml
+    with:
+      full-scan: true
+      runs-on: '["ubuntu-latest"]'

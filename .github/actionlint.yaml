@@ -4,3 +4,6 @@ paths:
   .github/workflows/quality-gates.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
+  .github/workflows/semgrep.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
