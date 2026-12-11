@@ -13,13 +13,15 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
    p/typescript p/java p/dockerfile`) are fetched from semgrep.dev at run time. That fetch is the
    only network use. `scripts/semgrep/semgrep_ci.py rules` (from this repo, at the same SHA as the
    workflow) merges them into one rule file and drops every secrets rule: each rule id in `p/secrets`
-   and every id under `generic.secrets.`. gitleaks and TruffleHog own secrets; Semgrep's copies of
-   them would only duplicate findings and put matched text in the artifact.
+   and every id under `generic.secrets.`. gitleaks and TruffleHog own secrets. Code-pattern rules
+   such as a hardcoded JWT key stay: they are SAST rules, not the secrets ruleset.
 2. **Scan.** A digest-pinned Semgrep image runs in a container with no network (`--network none`):
    no login, no token, no metrics, no version check.
    - **pull_request:** diff-aware. The baseline is the merge base of the PR and its base branch
      (`--baseline-commit`). Semgrep scans only the files the PR changes and reports only the
-     findings the baseline does not already have.
+     findings the baseline does not already have. A changed file of any size is scanned
+     (`--max-target-bytes 0`; Semgrep's default skips files over 1 MB unseen), and each rule gets
+     30 s per file instead of 5.
    - **Any other event** (the weekly schedule, workflow_dispatch), or `full-scan: true`: the whole
      repository.
 3. **Verdict.** `semgrep_ci.py report` writes the job summary.
@@ -27,6 +29,10 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
      WARNING, INFO, MEDIUM and LOW only report. A severity the helper has no rule for counts as
      ERROR, so a new Semgrep name cannot slip through. Each finding is also an annotation on the
      PR's Files tab.
+   - On a PR, a Semgrep error also fails the check (a rule timeout, a file it could not parse, a
+     rule that did not load): a finding in that file may be unseen. The one exception is
+     PartialParsing, where Semgrep still scanned the file. The summary lists each error; fix the
+     syntax, or exclude a generated or vendored file.
    - A full scan never fails on findings. It uploads `semgrep.json` and `semgrep.sarif` as the
      artifact `semgrep-full-scan`, kept 30 days.
    - A Semgrep crash, an unreadable rule pack or output that cannot be read fails the job in
@@ -88,8 +94,10 @@ security bug is fixed, with a test, or filed as a tech-debt issue.
 ## Changing the workflow
 
 A PR to this repo runs `Semgrep (this repo)` (`semgrep-this-repo.yml`): both scan modes, with the
-workflow and helper the PR carries, on GitHub-hosted runners (this repo is public). The helper's
-tests run in `Quality gates (this repo)`. After merging, move each caller's pin to the new SHA.
+workflow and helper the PR carries, on GitHub-hosted runners (this repo is public), plus
+`scripts/semgrep/tests/e2e_scan.py`: fixture repos scanned with the pinned image, proving that
+the diff scan reports only new findings, still scans a changed file over 1 MB, and that a full
+scan reports everything. The helper's unit tests run in `Quality gates (this repo)`. After merging, move each caller's pin to the new SHA.
 
 Updating Semgrep: pick a release tag of `semgrep/semgrep`, take its digest
 (`docker buildx imagetools inspect semgrep/semgrep:<tag>`), replace `SEMGREP_IMAGE`, and set the

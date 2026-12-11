@@ -1,8 +1,9 @@
 name: Semgrep (this repo)
 
 # This repo's own caller of the shared semgrep.yml. A PR here runs the workflow and helper it
-# carries, both scan modes, so a change is tested before any repo pins it. GitHub-hosted: this repo
-# is public (free minutes) and the fm-ci runner group serves private repos only.
+# carries, both scan modes plus an end-to-end check of the scan on fixture repos, so a change is
+# tested before any repo pins it. GitHub-hosted: this repo is public (free minutes) and the fm-ci
+# runner group serves private repos only.
 
 on:
   pull_request:
@@ -21,3 +22,19 @@ jobs:
     with:
       full-scan: true
       runs-on: '["ubuntu-latest"]'
+
+  e2e:
+    # semgrep_ci.py scan + report on fixture repos with the image semgrep.yml pins: the baseline pass
+    # reports only new findings, a changed file over 1 MB is still scanned, a full scan reports all
+    name: semgrep scan end-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: e2e
+        run: python3 scripts/semgrep/tests/e2e_scan.py

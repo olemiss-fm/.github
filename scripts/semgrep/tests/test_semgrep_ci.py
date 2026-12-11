@@ -223,3 +223,85 @@ def test_annotation_escapes_workflow_command_characters(tmp_path, capsys):
 def test_summary_table_escapes_pipes(tmp_path):
     _, summary = run_report(tmp_path, "diff", [result("a.b", "WARNING", message="a | b")])
     assert "a \\| b" in summary
+
+
+# ---- Semgrep errors on a diff scan ---------------------------------------------
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"level": "warn", "type": "Timeout", "path": "app/x.py", "message": "Timeout when running r on app/x.py"},
+        {"level": "warn", "type": "Syntax error", "path": "app/x.py", "message": "Syntax error at line 3"},
+        {"level": "error", "type": "Rule parse error", "message": "rule r did not load"},
+        {"level": "warn", "type": ["SomeNewKind", [{"path": "app/x.py"}]], "path": "app/x.py"},
+        {"level": "warn"},  # no type at all
+    ],
+)
+def test_diff_fails_closed_on_a_semgrep_error(tmp_path, error):
+    rc, summary = run_report(tmp_path, "diff", [], errors=[error])
+    assert rc == 1
+    assert "FAIL: 1 Semgrep error(s) on changed files" in summary
+    assert "### Semgrep errors that fail the check" in summary
+
+
+def test_diff_partial_parsing_only_reports(tmp_path):
+    error = {"level": "warn", "type": ["PartialParsing", [{"path": "a.sh"}]], "path": "a.sh", "message": "x"}
+    rc, summary = run_report(tmp_path, "diff", [], errors=[error])
+    assert rc == 0
+    assert (
+        "**ok.**" in summary
+        and "Semgrep errors (files it could not fully parse or rules that timed out): 1." in summary
+    )
+
+
+def test_diff_names_both_failure_kinds(tmp_path):
+    rc, summary = run_report(tmp_path, "diff", [result("a.b", "ERROR")], errors=[{"type": "Timeout", "path": "x"}])
+    assert rc == 1
+    assert "FAIL: 1 blocking finding(s), 1 Semgrep error(s) on changed files" in summary
+
+
+def test_full_scan_reports_errors_without_failing(tmp_path):
+    rc, summary = run_report(tmp_path, "full", [], errors=[{"type": "Timeout", "path": "x"}])
+    assert rc == 0
+    assert "Semgrep errors that fail" not in summary
+
+
+def test_report_refuses_errors_that_are_not_a_list(tmp_path):
+    rc, _ = run_report(tmp_path, "diff", [], raw='{"results": [], "errors": {"a": 1}}')
+    assert rc == 2
+
+
+# ---- scan ----------------------------------------------------------------------
+def test_scan_refuses_diff_without_baseline(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(semgrep_ci.shutil, "which", lambda _: "/usr/bin/docker")
+    args = ["scan", "--image", "img", "--rules", "r.json", "--out", str(tmp_path), "--mode", "diff", "--label", "l"]
+    assert semgrep_ci.main(args) == 2
+    assert "needs --baseline" in capsys.readouterr().err
+
+
+def test_scan_refuses_without_docker(tmp_path, monkeypatch):
+    monkeypatch.setattr(semgrep_ci.shutil, "which", lambda _: None)
+    args = ["scan", "--image", "img", "--rules", "r.json", "--out", str(tmp_path), "--mode", "full", "--label", "l"]
+    assert semgrep_ci.main(args) == 2
+
+
+def test_scan_builds_the_container_command(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, check):
+        seen["cmd"] = cmd
+        return type("Done", (), {"returncode": 7})()
+
+    monkeypatch.setattr(semgrep_ci.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(semgrep_ci.subprocess, "run", fake_run)
+    args = ["scan", "--image", "img@sha256:1", "--rules", "r.json", "--out", str(tmp_path), "--mode", "diff"]
+    args += ["--baseline", "abc", "--label", "lab", "--exclude", "archive", "--exclude=-odd"]
+    assert semgrep_ci.main(args) == 7  # Semgrep's own exit code passes through
+    cmd = seen["cmd"]
+    assert cmd[:7] == ["/usr/bin/docker", "run", "--rm", "--network", "none", "--label", "lab"]
+    tail = cmd[cmd.index("img@sha256:1") :]
+    assert tail[:3] == ["img@sha256:1", "semgrep", "scan"]
+    for flag in (["--baseline-commit", "abc"], ["--max-target-bytes", "0"], ["--metrics", "off"]):
+        i = tail.index(flag[0])
+        assert tail[i : i + 2] == flag
+    assert "--exclude=archive" in tail and "--exclude=-odd" in tail
+    assert "--sarif-output" not in tail

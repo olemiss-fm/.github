@@ -4,11 +4,15 @@
   rules   merge the registry packs the caller named into one rule file, minus every secrets rule
           (gitleaks and TruffleHog own secrets). Runs in the Semgrep container: it needs
           ruamel.yaml, which that image carries.
+  scan    run the pinned Semgrep image on the checkout in the current directory, in a container
+          with no network: diff-aware against a baseline commit, or the whole repository.
   report  read Semgrep's JSON output, write the job summary and the PR annotations, and give the
-          verdict: on a diff scan a blocking finding fails the check; a full scan only reports.
-          Standard library only, so it runs on the runner's own python3.
+          verdict: on a diff scan a blocking finding, or a Semgrep error on a changed file, fails
+          the check; a full scan only reports.
+scan and report use the standard library only, so they run on the runner's own python3.
 
-Exit codes: 0 pass, 1 a blocking finding on a diff scan, 2 the input could not be read or judged.
+Exit codes: 0 pass, 1 a blocking finding or Semgrep error on a diff scan, 2 the input could not be
+read or judged; scan passes Semgrep's own exit code through.
 """
 
 from __future__ import annotations
@@ -16,6 +20,9 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,6 +31,13 @@ BLOCKING = frozenset({"ERROR", "HIGH", "CRITICAL"})
 REPORTING = frozenset({"WARNING", "MEDIUM", "INFO", "LOW"})
 # Registry rules under this prefix are secret detectors even when p/secrets does not list them.
 SECRETS_PREFIX = "generic.secrets."
+# Semgrep error types that still leave the file scanned. Any other error (a timeout, a syntax error,
+# a rule that did not load, a type Semgrep adds later) means a changed file may hold a finding no
+# one saw, so it fails a diff scan.
+SCANNED_DESPITE = frozenset({"PartialParsing"})
+# Per rule and file, in seconds, on a diff scan (Semgrep's default is 5): only changed files are
+# scanned, and a timeout fails the check, so a large changed file gets room instead of a red check.
+DIFF_RULE_TIMEOUT_S = 30
 MAX_ROWS = 100
 MAX_ANNOTATIONS = 50
 
@@ -79,6 +93,34 @@ def cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scan(args: argparse.Namespace) -> int:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise SystemExit("semgrep_ci scan: docker is not on PATH")
+    if args.mode == "diff" and not args.baseline:
+        raise SystemExit("semgrep_ci scan: a diff scan needs --baseline")
+    semgrep = ["--config", "/semgrep-rules.json", "--metrics", "off", "--disable-version-check"]
+    semgrep += ["--json", "--output", "/out/semgrep.json"]
+    # one argument each, so a glob that starts with "-" is never read as an option
+    semgrep += [f"--exclude={glob}" for glob in args.exclude]
+    if args.mode == "diff":
+        # no size cap: a changed file over Semgrep's default 1 MB would otherwise be skipped unseen
+        semgrep += ["--baseline-commit", args.baseline, "--max-target-bytes", "0"]
+        semgrep += ["--timeout", str(DIFF_RULE_TIMEOUT_S)]
+    else:
+        semgrep += ["--sarif-output", "/out/semgrep.sarif"]
+    cmd = [docker, "run", "--rm", "--network", "none", "--label", args.label]
+    cmd += ["--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:exec,mode=1777"]  # noqa: S108 the container's own /tmp
+    cmd += ["-e", "HOME=/tmp"]
+    cmd += ["-e", "SEMGREP_SEND_METRICS=off", "-v", f"{Path.cwd()}:/src", "-w", "/src"]
+    # the rules sit at / so Semgrep does not prefix each rule id with their directory
+    cmd += ["-v", f"{args.rules.resolve()}:/semgrep-rules.json:ro", "-v", f"{args.out.resolve()}:/out"]
+    cmd += [args.image, "semgrep", "scan", *semgrep]
+    print("+ " + " ".join(cmd), flush=True)
+    # an argument list, no shell: the caller's inputs reach Semgrep as single arguments
+    return subprocess.run(cmd, check=False).returncode  # noqa: S603
+
+
 def severity_of(result: dict) -> str:
     sev = result.get("extra", {}).get("severity")
     return sev.upper() if isinstance(sev, str) else "UNKNOWN"
@@ -92,6 +134,14 @@ def is_blocking(severity: str) -> bool:
 def one_line(text: str, limit: int = 160) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def error_type(error: dict) -> str:
+    """Semgrep gives some error types as a string, others as [name, details]."""
+    kind = error.get("type") if isinstance(error, dict) else None
+    if isinstance(kind, list) and kind:
+        kind = kind[0]
+    return kind if isinstance(kind, str) else "unknown"
 
 
 def location(result: dict) -> tuple[str, int]:
@@ -115,25 +165,76 @@ def load_results(path: Path) -> dict:
         raise SystemExit(f"semgrep_ci report: cannot read Semgrep output {path}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
         raise SystemExit(f"semgrep_ci report: {path} has no results list")
+    if not isinstance(doc.get("errors", []), list):
+        raise SystemExit(f"semgrep_ci report: {path} has an errors field that is not a list")
     for res in doc["results"]:
         if not isinstance(res, dict) or not isinstance(res.get("check_id"), str):
             raise SystemExit(f"semgrep_ci report: {path} has a result without a check_id")
     return doc
 
 
+def errors_section(unjudged: list[dict]) -> list[str]:
+    if not unjudged:
+        return []
+    lines = [
+        "### Semgrep errors that fail the check",
+        "",
+        "Semgrep could not fully scan these changed files, so a finding in them may be unseen. Fix the "
+        "syntax, or exclude a generated or vendored file (`.semgrepignore` or the caller's `exclude`).",
+        "",
+    ]
+    for err in unjudged[:MAX_ROWS]:
+        where = err.get("path") or "(no file: a rule or engine error)"
+        lines.append(f"- {error_type(err)}: `{where}` {one_line(err.get('message', ''))}")
+    return [*lines, ""]
+
+
+def count_table(header: str, counts: collections.Counter) -> list[str]:
+    """A markdown table of counts, largest first; each key is a tuple of cells."""
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [header, "|" + "---|" * (header.count("|") - 1), *(f"| {' | '.join(k)} | {n} |" for k, n in ordered), ""]
+
+
+def findings_table(results: list[dict]) -> list[str]:
+    ordered = sorted(results, key=lambda r: (not is_blocking(severity_of(r)), location(r)))
+    lines = ["### Findings", "", "| Severity | Where | Rule | Message |", "|---|---|---|---|"]
+    for res in ordered[:MAX_ROWS]:
+        path, line = location(res)
+        msg = one_line(res.get("extra", {}).get("message", "")).replace("|", "\\|")
+        lines.append(f"| {severity_of(res)} | `{path}:{line}` | `{res['check_id']}` | {msg} |")
+    if len(ordered) > MAX_ROWS:
+        lines.append(f"\n{len(ordered) - MAX_ROWS} more not shown; the step log has every finding.")
+    return [*lines, ""]
+
+
+def annotations_for(results: list[dict]) -> list[str]:
+    out = []
+    for res in sorted(results, key=lambda r: not is_blocking(severity_of(r)))[:MAX_ANNOTATIONS]:
+        path, line = location(res)
+        level = "error" if is_blocking(severity_of(res)) else "warning"
+        title = escape_property(f"semgrep {severity_of(res)} {res['check_id']}")
+        msg = escape_data(one_line(res.get("extra", {}).get("message", ""), 500))
+        out.append(f"::{level} file={escape_property(path)},line={line},title={title}::{msg}")
+    return out
+
+
 def render(doc: dict, mode: str) -> tuple[list[str], int, list[str]]:
-    """The summary lines, the blocking count, and the annotation commands."""
+    """The summary lines, the count of what fails a diff scan, and the annotation commands."""
     results = doc["results"]
-    by_sev = collections.Counter(severity_of(r) for r in results)
+    by_sev = collections.Counter((severity_of(r),) for r in results)
     blocking = [r for r in results if is_blocking(severity_of(r))]
     scanned = len((doc.get("paths") or {}).get("scanned") or [])
     errors = doc.get("errors") or []
-    unknown = sorted(s for s in by_sev if s not in BLOCKING | REPORTING)
+    diff = mode == "diff"
+    # on a diff scan, an error that may have hidden a finding fails the check like one
+    unjudged = [e for e in errors if error_type(e) not in SCANNED_DESPITE] if diff else []
+    unknown = sorted(s for (s,) in by_sev if s not in BLOCKING | REPORTING)
 
-    scope = "files this PR changes, new findings only" if mode == "diff" else "whole repository"
-    lines = [f"## Semgrep ({scope})", ""]
-    if mode == "diff":
-        verdict = f"FAIL: {len(blocking)} blocking finding(s)" if blocking else "ok"
+    lines = [f"## Semgrep ({'files this PR changes, new findings only' if diff else 'whole repository'})", ""]
+    if diff:
+        fails = [f"{len(blocking)} blocking finding(s)"] if blocking else []
+        fails += [f"{len(unjudged)} Semgrep error(s) on changed files"] if unjudged else []
+        verdict = "FAIL: " + ", ".join(fails) if fails else "ok"
         lines.append(f"**{verdict}.** ERROR (HIGH, CRITICAL) fails the check; WARNING and INFO only report.")
     else:
         lines.append("Report only: a full scan never fails on findings.")
@@ -145,42 +246,20 @@ def render(doc: dict, mode: str) -> tuple[list[str], int, list[str]]:
     ]
     if unknown:
         lines += [f"Unknown severity, counted as blocking: {', '.join(unknown)}.", ""]
+    lines += errors_section(unjudged)
     if results:
-        lines += ["| Severity | Findings |", "|---|---|"]
-        lines += [f"| {sev} | {n} |" for sev, n in sorted(by_sev.items(), key=lambda kv: (-kv[1], kv[0]))]
-        lines.append("")
-    if mode == "full" and results:
-        by_rule = collections.Counter((severity_of(r), r["check_id"]) for r in results)
-        lines += ["### By rule", "", "| Severity | Rule | Findings |", "|---|---|---|"]
-        lines += [
-            f"| {sev} | `{rule}` | {n} |" for (sev, rule), n in sorted(by_rule.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
-        lines.append("")
-    if mode == "diff" and results:
-        ordered = sorted(results, key=lambda r: (not is_blocking(severity_of(r)), location(r)))
-        lines += ["### Findings", "", "| Severity | Where | Rule | Message |", "|---|---|---|---|"]
-        for res in ordered[:MAX_ROWS]:
-            path, line = location(res)
-            msg = one_line(res.get("extra", {}).get("message", "")).replace("|", "\\|")
-            lines.append(f"| {severity_of(res)} | `{path}:{line}` | `{res['check_id']}` | {msg} |")
-        if len(ordered) > MAX_ROWS:
-            lines.append(f"\n{len(ordered) - MAX_ROWS} more not shown; the step log has every finding.")
-        lines.append("")
-
-    annotations = []
-    if mode == "diff":
-        for res in sorted(results, key=lambda r: not is_blocking(severity_of(r)))[:MAX_ANNOTATIONS]:
-            path, line = location(res)
-            level = "error" if is_blocking(severity_of(res)) else "warning"
-            title = escape_property(f"semgrep {severity_of(res)} {res['check_id']}")
-            msg = escape_data(one_line(res.get("extra", {}).get("message", ""), 500))
-            annotations.append(f"::{level} file={escape_property(path)},line={line},title={title}::{msg}")
-    return lines, len(blocking), annotations
+        lines += count_table("| Severity | Findings |", by_sev)
+        if diff:
+            lines += findings_table(results)
+        else:
+            by_rule = collections.Counter((severity_of(r), f"`{r['check_id']}`") for r in results)
+            lines += ["### By rule", "", *count_table("| Severity | Rule | Findings |", by_rule)]
+    return lines, len(blocking) + len(unjudged), annotations_for(results) if diff else []
 
 
 def cmd_report(args: argparse.Namespace) -> int:
     doc = load_results(args.input)
-    lines, blocking, annotations = render(doc, args.mode)
+    lines, failing, annotations = render(doc, args.mode)
     text = "\n".join(lines) + "\n"
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as fh:
@@ -191,7 +270,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(f"{severity_of(res)} {path}:{line} {res['check_id']}")
     for cmd in annotations:
         print(cmd)
-    return 1 if args.mode == "diff" and blocking else 0
+    return 1 if args.mode == "diff" and failing else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -201,13 +280,22 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--secrets", type=Path, required=True, help="the p/secrets pack, whose rule ids are dropped")
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("packs", type=Path, nargs="+")
+    s = sub.add_parser("scan", help="run the pinned Semgrep image on the checkout in the current directory")
+    s.add_argument("--image", required=True, help="the Semgrep image, by digest")
+    s.add_argument("--rules", type=Path, required=True, help="the merged rule file (from rules)")
+    s.add_argument("--out", type=Path, required=True, help="directory for semgrep.json (and semgrep.sarif)")
+    s.add_argument("--mode", choices=("diff", "full"), required=True)
+    s.add_argument("--baseline", default="", help="the merge base commit (diff mode)")
+    s.add_argument("--exclude", action="append", default=[], help="a path or glob Semgrep skips (repeatable)")
+    s.add_argument("--label", required=True, help="docker label, so a cancelled run's container can be removed")
     p = sub.add_parser("report", help="summary, annotations and verdict from Semgrep's JSON output")
     p.add_argument("--input", type=Path, required=True)
     p.add_argument("--mode", choices=("diff", "full"), required=True)
     p.add_argument("--summary", type=Path, help="append the markdown here ($GITHUB_STEP_SUMMARY)")
     args = ap.parse_args(argv)
     try:
-        return cmd_rules(args) if args.cmd == "rules" else cmd_report(args)
+        commands = {"rules": cmd_rules, "scan": cmd_scan, "report": cmd_report}
+        return commands[args.cmd](args)
     except SystemExit as exc:
         if isinstance(exc.code, str):
             print(exc.code, file=sys.stderr)
