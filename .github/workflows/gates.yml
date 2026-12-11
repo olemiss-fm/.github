@@ -20,7 +20,7 @@ jobs:
       runs-on: '["ubuntu-latest"]'
 
   ratchet-tests:
-    name: ratchet self-tests
+    name: ratchet and semgrep helper self-tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -36,6 +36,7 @@ jobs:
             -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD:/repo:ro" -w /repo \
             python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 sh -c '
             set -e
-            pip install -q --user --no-warn-script-location pytest==9.1.1
-            python -m pytest scripts/quality/tests -q -p no:cacheprovider
+            # ruamel.yaml as in the Semgrep image semgrep.yml pins (the helper parses rule packs with it)
+            pip install -q --user --no-warn-script-location pytest==9.1.1 ruamel.yaml==0.19.1
+            python -m pytest scripts/quality/tests scripts/semgrep/tests -q -p no:cacheprovider
           '
