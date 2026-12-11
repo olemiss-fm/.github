@@ -15,7 +15,9 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
    workflow) merges them into one rule file and drops every secrets rule: each rule id in `p/secrets`
    and every id under `generic.secrets.`. It also drops each rule the pinned Semgrep cannot run
    (its `min-version` is newer, or its `max-version` older), since Semgrep reports such a rule as
-   an error, and the log line counts both drops.
+   an error, and the log line counts both drops. gitleaks and TruffleHog own secrets; code-pattern
+   rules such as a hardcoded JWT key stay: they are SAST rules, not the secrets ruleset.
+
    The merged rules are a **weekly snapshot**: they are cached under a key made of the ISO week
    (UTC), the image digest, the helper's hash and the pack list. The scheduled scan on main merges
    them early each week and saves them; every PR that week restores them in about a second instead
@@ -31,8 +33,8 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
    ```bash
    gh cache list --repo olemiss-fm/<repo> --key semgrep-rules-
    gh cache delete --repo olemiss-fm/<repo> <key>
-   ``` gitleaks and TruffleHog own secrets. Code-pattern rules
-   such as a hardcoded JWT key stay: they are SAST rules, not the secrets ruleset.
+   ```
+
 2. **Scan.** A digest-pinned Semgrep image runs in a container with no network (`--network none`):
    no login, no token, no metrics, no version check.
    - **pull_request:** diff-aware. The baseline is the merge base of the PR and its base branch
