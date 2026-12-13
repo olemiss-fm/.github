@@ -42,7 +42,8 @@ SCANNED_DESPITE = frozenset({"PartialParsing"})
 # Per rule and file, in seconds, on a diff scan (Semgrep's default is 5): only changed files are
 # scanned, and a timeout fails the check, so a large changed file gets room instead of a red check.
 # 900 s covers the slowest taint rule measured on a large ops file (672 s, olemiss-fm/ops#2121) and
-# stays under the job's default timeout-minutes (20), so a runaway rule still ends as a named Timeout.
+# stays under the job's default timeout-minutes (20), so a single runaway rule still ends as a named
+# Timeout (several on one file can outlast the job, which is killed and still fails the check).
 DIFF_RULE_TIMEOUT_S = 900
 MAX_ROWS = 100
 MAX_ANNOTATIONS = 50
