@@ -41,7 +41,8 @@ repo's runners (`fm-ci` by default, so 0 GitHub minutes).
      (`--baseline-commit`). Semgrep scans only the files the PR changes and reports only the
      findings the baseline does not already have. A changed file of any size is scanned
      (`--max-target-bytes 0`; Semgrep's default skips files over 1 MB unseen), and each rule gets
-     30 s per file instead of 5.
+     900 s per file instead of 5 (a taint rule took 672 s on a large file, olemiss-fm/ops#2121). A
+     caller that changes several large files may need a longer `timeout-minutes`.
    - **schedule or workflow_dispatch**, or `full-scan: true`: the whole repository.
    - **Any other event** (push, merge_group, pull_request_target) is refused: the job fails
      rather than run a report-only scan that would always pass.

@@ -305,6 +305,37 @@ def test_scan_builds_the_container_command(tmp_path, monkeypatch):
         assert tail[i : i + 2] == flag
     assert "--exclude=archive" in tail and "--exclude=-odd" in tail
     assert "--sarif-output" not in tail
+    i = tail.index("--timeout")
+    assert tail[i : i + 2] == ["--timeout", "900"]  # olemiss-fm/ops#2121
+
+
+def test_full_scan_command_keeps_semgreps_default_timeout(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, check):
+        seen["cmd"] = cmd
+        return type("Done", (), {"returncode": 0})()
+
+    monkeypatch.setattr(semgrep_ci.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(semgrep_ci.subprocess, "run", fake_run)
+    args = ["scan", "--image", "img", "--rules", "r.json", "--out", str(tmp_path), "--mode", "full", "--label", "l"]
+    assert semgrep_ci.main(args) == 0
+    assert "--timeout" not in seen["cmd"]
+    assert "--sarif-output" in seen["cmd"]
+
+
+def test_diff_rule_timeout_fits_inside_the_default_job_timeout():
+    # a runaway rule must end as a named Timeout (which fails the check), not as a killed job
+    from ruamel.yaml import YAML
+
+    workflow = os.path.join(os.path.dirname(__file__), "..", "..", "..", ".github", "workflows", "semgrep.yml")
+    with open(workflow, encoding="utf-8") as fh:
+        doc = YAML(typ="safe", pure=True).load(fh)
+    # YAML 1.1 readers turn the key "on" into True; ruamel's YAML 1.2 keeps it as "on"
+    triggers = doc.get("on", doc.get(True))
+    default_minutes = triggers["workflow_call"]["inputs"]["timeout-minutes"]["default"]
+    assert isinstance(default_minutes, int) and default_minutes > 0
+    assert default_minutes * 60 > semgrep_ci.DIFF_RULE_TIMEOUT_S
 
 
 # ---- plan ----------------------------------------------------------------------
